@@ -1,0 +1,38 @@
+# Runs Checkov against a Terraform folder. Fails the job on any finding.
+# Findings go to the Tests tab and are saved as an artifact for the AI stage.
+
+parameters:
+  - name: directory
+    type: string
+  - name: checkovSpec               # pin the scanner version
+    type: string
+    default: 'checkov~=3.2'
+
+steps:
+  - task: UsePythonVersion@0
+    displayName: Use Python 3.12
+    inputs:
+      versionSpec: '3.12'
+
+  - bash: python -m pip install --quiet "${{ parameters.checkovSpec }}"
+    displayName: Install Checkov
+
+  - bash: |
+      checkov -d "${{ parameters.directory }}" --framework terraform \
+        -o cli -o junitxml -o json \
+        --output-file-path console,checkov.xml,results.json
+    displayName: Run Checkov
+
+  - task: PublishTestResults@2
+    displayName: Publish findings to the Tests tab
+    condition: always()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(System.DefaultWorkingDirectory)/checkov.xml
+      testRunTitle: Checkov
+      failTaskOnFailedTests: false
+
+  - publish: $(System.DefaultWorkingDirectory)/results.json
+    artifact: checkov-results
+    displayName: Save findings for the AI stage
+    condition: always()

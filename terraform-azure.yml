@@ -1,0 +1,141 @@
+# Central Terraform pipeline for Azure.
+# Project repos call this with `extends:` and pin a version tag.
+# Requirement: the calling pipeline must name this repo's resource alias `templates`.
+#
+# Stages: Scan -> AI remediation (failed PRs only) -> Plan -> Apply (main only, approval on the environment)
+
+parameters:
+  - name: workingDirectory          # Terraform root folder in the project repo
+    type: string
+  - name: serviceConnection         # Azure Resource Manager service connection (workload identity federation)
+    type: string
+  - name: environment               # Azure DevOps environment that holds the prod approval
+    type: string
+    default: azure-prod
+  - name: secretsGroup              # variable group linked to Key Vault: openai-api-key, github-pat
+    type: string
+    default: devsecops-secrets
+  - name: terraformVersion
+    type: string
+    default: '1.10.5'
+  - name: aiModel
+    type: string
+    default: gpt-4o-mini
+  - name: cloudName                 # used in the AI prompt
+    type: string
+    default: Azure
+  - name: enableAiRemediation
+    type: boolean
+    default: true
+  - name: vmImage
+    type: string
+    default: ubuntu-latest
+
+stages:
+  # ── STAGE 1: Security scan ─────────────────────────────
+  - stage: Scan
+    displayName: Checkov security scan
+    pool:
+      vmImage: ${{ parameters.vmImage }}
+    jobs:
+      - job: Checkov
+        timeoutInMinutes: 15
+        steps:
+          - checkout: self
+          - template: steps/checkov.yml
+            parameters:
+              directory: ${{ parameters.workingDirectory }}
+
+  # ── STAGE 2: AI remediation (only when the scan fails on a PR) ──
+  - ${{ if eq(parameters.enableAiRemediation, true) }}:
+    - stage: AIRemediation
+      displayName: AI security remediation
+      dependsOn: Scan
+      condition: and(failed('Scan'), eq(variables['Build.Reason'], 'PullRequest'))
+      pool:
+        vmImage: ${{ parameters.vmImage }}
+      variables:
+        - group: ${{ parameters.secretsGroup }}   # secrets exist only in this stage
+      jobs:
+        - job: Remediate
+          timeoutInMinutes: 10
+          steps:
+            - checkout: templates                 # the script lives centrally, not in each project
+              path: templates
+            - download: current
+              artifact: checkov-results
+            - task: UsePythonVersion@0
+              displayName: Use Python 3.12
+              inputs:
+                versionSpec: '3.12'
+            - bash: python -m pip install --quiet -r "$(Pipeline.Workspace)/templates/scripts/requirements.txt"
+              displayName: Install dependencies
+            - bash: python "$(Pipeline.Workspace)/templates/scripts/remediate_ai.py"
+              displayName: Post AI fixes on the pull request
+              workingDirectory: $(Pipeline.Workspace)/checkov-results
+              env:
+                OPENAI_API_KEY: $(openai-api-key)       # secrets must be mapped explicitly
+                GITHUB_TOKEN: $(github-pat)
+                GITHUB_REPOSITORY: $(Build.Repository.Name)
+                PR_NUMBER: $(System.PullRequest.PullRequestNumber)
+                AI_MODEL: ${{ parameters.aiModel }}
+                CLOUD_NAME: ${{ parameters.cloudName }}
+
+  # ── STAGE 3: Terraform plan ───────────────────────────
+  - stage: Plan
+    displayName: Terraform plan
+    dependsOn: Scan
+    pool:
+      vmImage: ${{ parameters.vmImage }}
+    jobs:
+      - job: TerraformPlan
+        timeoutInMinutes: 30
+        steps:
+          - checkout: self
+          - template: steps/install-terraform.yml
+            parameters:
+              version: ${{ parameters.terraformVersion }}
+          - template: steps/terraform-cli.yml
+            parameters:
+              displayName: Terraform init, fmt, validate, plan
+              serviceConnection: ${{ parameters.serviceConnection }}
+              workingDirectory: $(System.DefaultWorkingDirectory)/${{ parameters.workingDirectory }}
+              script: |
+                terraform init -input=false
+                terraform fmt -check -recursive
+                terraform validate
+                terraform plan -input=false -out=tfplan
+          - publish: $(System.DefaultWorkingDirectory)/${{ parameters.workingDirectory }}/tfplan
+            artifact: tfplan
+            displayName: Save the exact plan for apply
+
+  # ── STAGE 4: Terraform apply (main only, waits for approval) ──
+  - stage: Apply
+    displayName: Terraform apply
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    pool:
+      vmImage: ${{ parameters.vmImage }}
+    jobs:
+      - deployment: TerraformApply
+        displayName: Apply the approved plan
+        timeoutInMinutes: 30
+        environment: ${{ parameters.environment }}   # approvals and checks live here, not in YAML
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - download: current
+                  artifact: tfplan
+                - template: steps/install-terraform.yml
+                  parameters:
+                    version: ${{ parameters.terraformVersion }}
+                - template: steps/terraform-cli.yml
+                  parameters:
+                    displayName: Terraform init and apply
+                    serviceConnection: ${{ parameters.serviceConnection }}
+                    workingDirectory: $(System.DefaultWorkingDirectory)/${{ parameters.workingDirectory }}
+                    script: |
+                      terraform init -input=false
+                      terraform apply -input=false "$(Pipeline.Workspace)/tfplan/tfplan"

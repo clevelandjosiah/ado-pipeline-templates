@@ -1,0 +1,20 @@
+# Installs a pinned Terraform version and verifies the download's checksum.
+
+parameters:
+  - name: version
+    type: string
+
+steps:
+  - bash: |
+      set -euo pipefail
+      V="${{ parameters.version }}"
+      cd "$(Agent.TempDirectory)"
+      curl -fsSLO "https://releases.hashicorp.com/terraform/${V}/terraform_${V}_linux_amd64.zip"
+      curl -fsSLO "https://releases.hashicorp.com/terraform/${V}/terraform_${V}_SHA256SUMS"
+      grep "terraform_${V}_linux_amd64.zip" "terraform_${V}_SHA256SUMS" | sha256sum -c -
+      unzip -o -q "terraform_${V}_linux_amd64.zip" -d tfbin
+      echo "##vso[task.prependpath]$(Agent.TempDirectory)/tfbin"
+    displayName: Install Terraform ${{ parameters.version }}
+
+  - bash: terraform version
+    displayName: Show Terraform version
